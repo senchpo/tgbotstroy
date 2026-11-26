@@ -1,45 +1,33 @@
-"""Pure, offline Telegram intake classification. No credentials or network access."""
+"""Pure Telegram intake: every recognized phone number is a CRM candidate.
+
+Do not interpret message wording to drop a possible customer. The CRM
+duplicate check, durable delivery queue and request UID protect downstream.
+"""
 
 import re
 from dataclasses import dataclass
 
 
+# Russian phones with +7, 7, 8, and the common bare 10-digit mobile format.
 PHONE_RE = re.compile(
-    r'(?<!\d)(?:\+7|7|8)[\s().-]*\d{3}[\s().-]*\d{3}'
-    r'[\s().-]*\d{2}[\s().-]*\d{2}(?!\d)'
-)
-
-REQUEST_WORDS = (
-    'ремонт', 'квартир', 'сануз', 'сан уз', 'с/у', 'с.у.', 'ванн',
-    'туалет', 'кухн', 'комнат', 'балкон', 'плит', 'отделк', 'покрас',
-    'штукатур', 'студи', 'электрик', 'сантехник', 'столешниц',
-    'помещен', 'офис', 'под ключ', 'новострой', 'вторичк',
-    'заявка', 'замер', 'смета', 'кв.м', 'м2', 'кв ', 'кап ',
-)
-
-STATUS_PHRASES = (
-    'не дозвони', 'недозвон', 'перезвон', 'не актуал', 'неактуал',
-    'отказ', 'смета отправ', 'выезд состоял', 'замер состоял',
-    'договор подпис', 'в работе', 'закрыт', 'оплат', 'сделка',
-    'отложен', 'поставил', 'назначили дело',
-)
-
-NEW_REQUEST_PHRASES = (
-    'новая заявка', 'новый клиент', 'новое обращение',
-    'просит ремонт', 'нужен ремонт', 'нужно сделать', 'хочет ремонт',
+    r'(?<!\d)(?:(?:\+7|7|8)[\s().-]*\d{3}|9\d{2})'
+    r'[\s().-]*\d{3}[\s().-]*\d{2}[\s().-]*\d{2}(?!\d)'
 )
 
 
 @dataclass(frozen=True)
 class Decision:
-    kind: str  # new_request | status_update | ambiguous | ignore
+    kind: str  # new_request | ignore
     reason: str
     phones: tuple[str, ...]
+    confidence: int = 0  # Deterministic rule, not a probability.
 
 
 def normalize_phone(raw: str) -> str:
     digits = re.sub(r'\D', '', raw)
-    if len(digits) == 11 and digits[0] == '8':
+    if len(digits) == 10 and digits.startswith('9'):
+        digits = '7' + digits
+    elif len(digits) == 11 and digits.startswith('8'):
         digits = '7' + digits[1:]
     return '+' + digits
 
@@ -51,18 +39,16 @@ def phones_in(text: str) -> tuple[str, ...]:
 def classify_message(text: str) -> Decision:
     phones = phones_in(text)
     if not phones:
-        return Decision('ignore', 'no_phone', ())
-    value = text.casefold()
-    request = any(x in value for x in REQUEST_WORDS)
-    status = any(x in value for x in STATUS_PHRASES)
-    explicit_new = any(x in value for x in NEW_REQUEST_PHRASES)
-    if explicit_new and request:
-        return Decision('new_request', 'explicit_new_request', phones)
-    if status:
-        return Decision('status_update', 'known_status_phrase', phones)
-    if request:
-        return Decision('new_request', 'phone_and_work_intent', phones)
-    return Decision('ambiguous', 'phone_without_work_intent', phones)
+        return Decision('ignore', 'no_phone', (), 0)
+    # The user explicitly requires every phone-bearing message to be a lead
+    # candidate. Status words, payment terms and requests for callbacks must
+    # never cause a pre-CRM rejection.
+    return Decision('new_request', 'phone_present', phones, 99)
+
+
+def needs_manual_review(text: str, decision: Decision | None = None) -> bool:
+    """Only CRM dedup decides; wording-based review is disabled."""
+    return False
 
 
 def event_uid(chat_id: int, message_id: int, phone: str) -> str:
