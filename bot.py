@@ -5,7 +5,7 @@ import os
 import re
 import threading
 from datetime import datetime
-from intake import classify_message, event_uid, needs_manual_review
+from intake import PHONE_RE, classify_message, event_uid, needs_manual_review
 from delivery_queue import DeliveryQueue
 
 # ============================================
@@ -139,10 +139,8 @@ STATUS_MARKERS = (
     'договор подпис', 'в работе', 'закрыт', 'оплат',
 )
 
-PHONE_PATTERN = re.compile(
-    r'(?<!\d)(?:\+7|7|8)[\s().-]*\d{3}[\s().-]*\d{3}'
-    r'[\s().-]*\d{2}[\s().-]*\d{2}(?!\d)'
-)
+# Use exactly the same phone pattern for routing and CRM payload parsing.
+PHONE_PATTERN = PHONE_RE
 
 
 def extract_phones(text: str) -> list[str]:
@@ -169,7 +167,17 @@ def parse_lead_fallback(text: str) -> list[dict]:
         raw_match = next((m for m in PHONE_PATTERN.finditer(text)
                           if normalize_phone(m.group()) == phone), None)
         suffix = text[raw_match.end():].strip(' .,;:-') if raw_match else ''
+        # Operators sometimes put the date before the customer's name.
+        suffix = re.sub(r'^\d{1,2}[./]\d{1,2}(?:[./]\d{2,4})?\s*',
+                        '', suffix).strip(' .,;:-')
         first_word = re.match(r'([А-ЯЁ][а-яё]+)\b', suffix)
+        non_names = {'Здравствуйте', 'Добрый', 'Привет', 'Ищу', 'Нужен',
+                     'Нужна', 'Москва', 'Мытищи', 'Временный', 'Ремонт'}
+        if first_word and first_word.group(1) in non_names:
+            # Example: 'Москва, Евгений — нужен ремонт' after the phone.
+            alternate = re.match(r'(?:Москва|Мытищи)[,\s]+([А-ЯЁ][а-яё]+)\b',
+                                 suffix)
+            first_word = alternate if alternate else None
         if not first_word and raw_match:
             prefix_lines = text[:raw_match.start()].splitlines()
             prefix = prefix_lines[-1].strip(' .,;:-') if prefix_lines else ''
@@ -704,6 +712,27 @@ def send_review_notifications():
                       f'{type(exc).__name__}')
 
 
+def send_delivery_alerts():
+    """Alert the admin once after repeated CRM failures; retain retry state."""
+    if REVIEW_ADMIN_CHAT_ID is None:
+        return
+    with _queue_mutex:
+        for chat_id, message_id, title, body, attempts in (
+                get_delivery_queue().retry_alerts_to_notify()):
+            short_body = body[:2600] + ('\n…' if len(body) > 2600 else '')
+            message = (f'🚨 Заявка не дошла до CRM после {attempts} попыток.\n'
+                       f'Бот автоматически продолжает повторять отправку.\n'
+                       f'Группа: {title} | сообщение №{message_id}\n\n'
+                       f'{short_body}')
+            try:
+                bot.send_message(REVIEW_ADMIN_CHAT_ID, message)
+                get_delivery_queue().retry_alert_notified(chat_id, message_id)
+                print(f'🚨 Уведомление о сбое: chat={chat_id} msg={message_id}')
+            except Exception as exc:
+                get_delivery_queue().retry_alert_failed(chat_id, message_id)
+                print(f'⚠️ Не удалось уведомить о сбое: {type(exc).__name__}')
+
+
 @bot.callback_query_handler(func=lambda call: bool(getattr(call, 'data', '')
                                                    and call.data.startswith('rv:')))
 def handle_review_decision(call):
@@ -801,10 +830,8 @@ def handle_message(message):
             or getattr(message, 'caption', None) or '')
     if not text or text.startswith('/') or len(text) < 10:
         return
-    if getattr(message.from_user, 'is_bot', False):
-        return
-    # A valid phone is sufficient: contractors often abbreviate the service
-    # (e.g. "с/у плиточные работы") or omit repair keywords altogether.
+    # Per the business rule, a valid phone always enters the CRM delivery
+    # queue, regardless of status phrases or who authored the group message.
     decision = classify_message(text)
     chat_title = getattr(message.chat, 'title', None) or 'Личные'
     if decision.phones:
@@ -908,6 +935,7 @@ def retry_loop():
         try:
             retry_pending()
             send_review_notifications()
+            send_delivery_alerts()
         except Exception as exc:
             # Do not permanently stop retries on an incidental SQLite/CRM error.
             print(f'⚠️ Цикл повторов: {type(exc).__name__}')

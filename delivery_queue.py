@@ -56,6 +56,16 @@ class DeliveryQueue:
                 updated_at REAL NOT NULL,
                 PRIMARY KEY(chat_id, message_id)
             )''')
+            # Escalate repeatedly failing deliveries without losing the event.
+            # A separate outbox lets Telegram DM failures retry independently.
+            db.execute('''CREATE TABLE IF NOT EXISTS retry_alerts (
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                notified_at REAL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                due_at REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY(chat_id, message_id)
+            )''')
 
     def _connect(self):
         return sqlite3.connect(self.path, timeout=15)
@@ -139,6 +149,8 @@ class DeliveryQueue:
         with self._connect() as db:
             db.execute('DELETE FROM pending WHERE chat_id = ? AND message_id = ?',
                        (chat_id, message_id))
+            db.execute('DELETE FROM retry_alerts WHERE chat_id=? AND message_id=?',
+                       (chat_id, message_id))
             db.execute('''UPDATE manual_review SET state='delivered', body=''
                 WHERE chat_id=? AND message_id=? AND state='approved' ''',
                 (chat_id, message_id))
@@ -154,6 +166,37 @@ class DeliveryQueue:
             db.execute('''UPDATE pending SET attempts=?, due_at=?
                 WHERE chat_id=? AND message_id=?''',
                 (attempts, time.time() + delay, chat_id, message_id))
+            if attempts >= 3:
+                db.execute('''INSERT OR IGNORE INTO retry_alerts
+                    (chat_id, message_id) VALUES (?, ?)''', (chat_id, message_id))
+
+    def retry_alerts_to_notify(self, limit: int = 10):
+        with self._connect() as db:
+            return db.execute('''SELECT a.chat_id, a.message_id, p.chat_title,
+                p.body, p.attempts FROM retry_alerts a JOIN pending p
+                ON p.chat_id=a.chat_id AND p.message_id=a.message_id
+                WHERE a.notified_at IS NULL AND a.due_at<=?
+                ORDER BY p.attempts DESC LIMIT ?''',
+                (time.time(), limit)).fetchall()
+
+    def retry_alert_notified(self, chat_id: int, message_id: int):
+        with self._connect() as db:
+            db.execute('''UPDATE retry_alerts SET notified_at=?
+                WHERE chat_id=? AND message_id=?''',
+                (time.time(), chat_id, message_id))
+
+    def retry_alert_failed(self, chat_id: int, message_id: int):
+        with self._connect() as db:
+            row = db.execute('''SELECT attempts FROM retry_alerts
+                WHERE chat_id=? AND message_id=?''',
+                (chat_id, message_id)).fetchone()
+            if row is None:
+                return
+            attempts = row[0] + 1
+            db.execute('''UPDATE retry_alerts SET attempts=?, due_at=?
+                WHERE chat_id=? AND message_id=?''',
+                (attempts, time.time() + min(3600, 10 * (2 ** min(attempts - 1, 9))),
+                 chat_id, message_id))
 
     def add_review(self, chat_id: int, message_id: int, chat_title: str,
                    body: str) -> int:

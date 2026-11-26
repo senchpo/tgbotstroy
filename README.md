@@ -3,27 +3,20 @@
 The bot listens to ordinary text messages in Telegram groups and creates a
 Bitrix24 contact and lead for new repair requests.
 
-## Filtering
+## Intake rule (26 November 2026)
 
-A message is eligible if it contains a Russian phone number and looks like a
-new request. Accepted examples include a number with repair details (even
-`косметика`, `31м`, `с/у`), a number with a name, just a phone number, or a
-partner's `Временный номер: +7 ...`.
+**Every observed message with a recognized Russian phone is a lead
+candidate.** Accepted formats include `+7`, `7`, `8`, and bare 10-digit
+mobile numbers beginning with `9`. It does not matter whether the message is
+long, includes only a phone, says `оплата` / `перезвон` / `отказ`, or is a
+reply with a quoted number. No keyword-based classifier can suppress a
+phone-bearing event before CRM deduplication. There are no confidence
+thresholds or manual approval steps for new phone-bearing messages.
 
-The `intake.py` classifier returns `new_request`, `status_update`, `ambiguous`,
-or `ignore` with a machine-readable reason and a 0–99 **heuristic confidence
-score**. This percentage is a ranking by rules, **not** a statistically
-measured probability. Known status phrases such as
-`перезвон`, `недозвон`, `выезд состоялся`, and `смета отправлена` exclude
-messages unless they clearly indicate a *new* request. This is a conservative
-rule, not a perfect intent detector. Clear new requests go to CRM; plausible
-ambiguous requests with scores at least 60 and location/work hints go to
-admin review. Use explicit `новая заявка` on unusual requests.
-
-Refusal of an optional **business card** (`от визитки отказался`,
-`отказалась от визитки`) is not a refusal of repair work. These phrases do
-not block an otherwise valid phone-bearing request. Refusal of the **repair**
-itself (`от ремонта отказался`) remains a status message and creates no lead.
+Only messages without a recognized phone are ignored. Repeated numbers are
+still blocked by the **CRM contact + lead phone duplicate check**: if the
+number already exists, a new lead is not created. That policy can reject
+valid new clients when a partner reuses temporary numbers.
 
 Short example accepted:
 
@@ -47,8 +40,10 @@ fails, the local parser remains the fallback.
 New requests are journaled in a SQLite `pending` table *before* attempting
 CRM writes. Transient failures are retried with bounded exponential backoff
 (10 seconds to 1 hour); successful events are removed. On restart, the retry
-worker resumes pending events. Each Telegram event/phone has a deterministic
-UID, so a successful partial delivery will be recognized on replay.
+worker resumes pending events. After three failed CRM delivery attempts, the
+designated Telegram admin is alerted privately; notification errors are also
+persisted and retried. Each Telegram event/phone has a deterministic UID,
+so a successful partial delivery will be recognized on replay.
 
 Polling now subscribes to **new messages, edited messages, and admin button
 callbacks**. If a partner edits an old message to include a phone or job
@@ -73,14 +68,13 @@ diagnostic `/test`, `/cache`, `/sources` commands. Without this setting those
 commands are disabled. Keep `USE_AI_PARSER=false` unless third-party AI data
 processing is explicitly intended.
 
-### Manual review of uncertain Telegram requests
+### Admin alerts and legacy manual review
 
-Clear repair requests (including phone-only messages) go to Bitrix24 without
-manual approval. Obvious phone-bearing statuses and ordinary chat are ignored.
-Only *plausible but unrecognized* phone-bearing requests are stored in a
-`manual_review` SQLite table, and the designated admin receives a private
-Telegram message with **Confirm** / **Reject** inline buttons. The table is on
-the same persistent `QUEUE_DB_PATH` volume as the delivery queue.
+The old `manual_review` table and its approval callbacks are retained for
+previously queued reviews. **No new message with a phone requires approval**:
+it is immediately sent to the CRM delivery queue, avoiding missed customers
+due to vague status words. New failed deliveries generate a private admin
+alert after three unsuccessful attempts, while retries continue automatically.
 
 - Set `REVIEW_ADMIN_CHAT_ID` to **one trusted person's Telegram numeric ID**;
   this user receives customer names, phone numbers, and raw chat text.
@@ -88,9 +82,9 @@ the same persistent `QUEUE_DB_PATH` volume as the delivery queue.
 - The admin must send `/start` to the bot in a private Telegram chat before
   Telegram permits the bot to send private notifications. `/myid` in that chat
   returns the admin's numeric ID for configuration.
-- Without either configuration, doubtful requests **remain stored** but no
-  private notification is sent. Once the ID is set and the bot restarts, pending
-  notifications are retried automatically.
+- Without either configuration, failures remain in the persistent CRM retry
+  queue, but private alerts cannot be sent. Once an admin is configured and
+  the bot restarts, unsent retry alerts can be delivered.
 - Confirming atomically moves a message to the normal Bitrix retry queue, and
   the existing Telegram UID deduplication applies. If Bitrix is unavailable,
   the confirmation stays in the persistent queue and retries automatically.
@@ -99,9 +93,9 @@ the same persistent `QUEUE_DB_PATH` volume as the delivery queue.
 - Failed private notifications retry with backoff. Very rarely, a crash after
   Telegram accepts a notification but before its receipt is journaled can
   create two notification messages. Only the first confirmation is applied.
-- The review classifier intentionally minimizes interruptions; it cannot
-  detect every possible uncommon lead wording. Admins should periodically
-  reconcile Telegram messages with CRM to find remaining misses.
+- Admins should periodically reconcile Telegram messages against CRM:
+  Telegram updates that were never received cannot be recovered from the
+  local journal, and duplicate phone matches can reject genuine new clients.
 
 Never set the review recipient to a shared group or an unverified Telegram ID.
 The review table may retain personal data until a decision is made; protect

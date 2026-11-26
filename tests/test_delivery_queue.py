@@ -39,6 +39,25 @@ class DeliveryQueueTests(unittest.TestCase):
         with patch('delivery_queue.time.time', return_value=1032):
             self.assertEqual(len(queue.ready()), 1)
 
+    def test_three_failures_trigger_durable_admin_alert(self):
+        queue = DeliveryQueue(self.path)
+        queue.enqueue(-100, 99, 'Партнёр', '89161234567 ремонт')
+        for moment in (1000, 1011, 1032):
+            with patch('delivery_queue.time.time', return_value=moment):
+                queue.defer(-100, 99)
+        reopened = DeliveryQueue(self.path)
+        alert, = reopened.retry_alerts_to_notify()
+        self.assertEqual(alert[:2], (-100, 99))
+        self.assertEqual(alert[4], 3)
+        reopened.retry_alert_failed(-100, 99)
+        self.assertEqual(reopened.retry_alerts_to_notify(), [])
+        with patch('delivery_queue.time.time', return_value=10**15):
+            self.assertEqual(len(reopened.retry_alerts_to_notify()), 1)
+            reopened.retry_alert_notified(-100, 99)
+        self.assertEqual(DeliveryQueue(self.path).retry_alerts_to_notify(), [])
+        reopened.complete(-100, 99)
+        self.assertEqual(DeliveryQueue(self.path).retry_alerts_to_notify(), [])
+
     def test_phone_precheck_is_durable_and_can_be_cancelled(self):
         queue = DeliveryQueue(self.path)
         self.assertFalse(queue.phone_prechecked('tg_case_1'))

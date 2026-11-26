@@ -39,6 +39,17 @@ class IntakeClassifierTests(unittest.TestCase):
         'Временный номер: +7989 406-51-66 Елена, Путилково, косметика',
         'Временный номер: +7989 406-51-66',
         '+7 980 699-54-55 Иван, 31м',
+        ('Временный номер: +7 984 328-59-26 Антон\n'
+         'Нужен капитальный ремонт раздельного санузла под ключ.\n'
+         'Объект: Москва, ул. Вавилова, 48.\n'
+         'Официальный договор, фиксированная смета, поэтапная оплата.\n'
+         'Когда может приехать сметчик на замер?'),
+        ('Временный номер: +7 936 592-30-57\n'
+         'Ищу бригаду для ремонта под ключ. Мытищи.\n'
+         'Бюджет 500 000–700 000 руб. Оплата строго поэтапно.'),
+        '79150892992 25.11.2026 Илона, актуален ремонт квартиры. Ждёт звонка.',
+        '79161236140 25.11.2026 Евгений — нужен частичный ремонт офиса. Нужен перезвон.',
+        '9161236140 Евгений, ремонт офиса',
     ]
     STATUS = [
         '89161234567 ремонт кухни, перезвонить',
@@ -73,8 +84,8 @@ class IntakeClassifierTests(unittest.TestCase):
     def test_table_of_realistic_group_messages(self):
         for expected, samples in [
             ('new_request', self.NEW),
-            ('status_update', self.STATUS),
-            ('ambiguous', self.AMBIGUOUS),
+            ('new_request', self.STATUS),
+            ('new_request', self.AMBIGUOUS),
             ('ignore', self.IGNORE),
         ]:
             for sample in samples:
@@ -89,9 +100,9 @@ class IntakeClassifierTests(unittest.TestCase):
         candidate = classify_message('Временный номер: +7989 406-51-66 Елена, косметика')
         self.assertGreaterEqual(candidate.confidence, 85)
         self.assertLessEqual(candidate.confidence, 99)
-        self.assertEqual(classify_message('89161234567 недозвон').confidence, 5)
+        self.assertEqual(classify_message('89161234567 недозвон').confidence, 99)
         self.assertEqual(classify_message('Просто сообщение').confidence, 0)
-        self.assertLess(classify_message('89161234567 привет').confidence, 85)
+        self.assertEqual(classify_message('89161234567 привет').confidence, 99)
 
     def test_event_uid_is_stable_but_distinct(self):
         a = event_uid(-100, 123, '+79775179200')
@@ -108,17 +119,17 @@ class IntakeClassifierTests(unittest.TestCase):
         for value in ('89775179200 привет', '89775179200 новый номер',
                       '89775179200 перезвонить', '89775179200 отказ'):
             with self.subTest(value=value):
-                self.assertNotEqual(classify_message(value).kind, 'new_request')
+                self.assertEqual(classify_message(value).kind, 'new_request')
 
-    def test_only_plausible_ambiguous_leads_are_escalated(self):
+    def test_no_phone_bearing_message_is_deferred_to_manual_review(self):
         for message in (
             'Мария +7 916 123-45-67, Москва, нужен расчёт',
             'Анна 89161234567, м. Молодёжная, консультация',
             '89161234567 установка ламината, сроки и стоимость',
         ):
             with self.subTest(message=message):
-                self.assertEqual(classify_message(message).kind, 'ambiguous')
-                self.assertTrue(needs_manual_review(message))
+                self.assertEqual(classify_message(message).kind, 'new_request')
+                self.assertFalse(needs_manual_review(message))
         for message in (
             '89161234567 привет',
             '89161234567 новый номер',
@@ -139,7 +150,12 @@ class IntakeClassifierTests(unittest.TestCase):
                        phone + ' ремонт кухни' if kind == 2 else
                        phone + ' недозвон')
             decision = classify_message(message)
-            self.assertEqual(decision.kind, 'status_update' if kind == 3 else 'new_request')
+            self.assertEqual(decision.kind, 'new_request')
+
+    def test_phone_formats_do_not_match_a_piece_of_a_longer_id(self):
+        self.assertEqual(phones_in('9161236140 и +7 (916) 123-61-40'),
+                         ('+79161236140',))
+        self.assertEqual(phones_in('код 1791612361400 не телефон'), ())
 
 
 if __name__ == '__main__':

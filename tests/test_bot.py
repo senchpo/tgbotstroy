@@ -56,6 +56,15 @@ class ParsingTests(unittest.TestCase):
                 self.assertTrue(lead['name'])
                 self.assertTrue(lead['address'])
 
+    def test_name_parser_ignores_greeting_and_reads_dated_intake(self):
+        raw = ('Временный номер: +7 936 592-30-57\nЗдравствуйте!\n'
+               'Ищу мастера для ремонта. Оплата поэтапно.')
+        lead, = bot.parse_lead_fallback(raw)
+        self.assertEqual(lead['name'], 'Не указано')
+        dated, = bot.parse_lead_fallback(
+            '79150892992 25.11.2026 Илона, Москва, ремонт квартиры')
+        self.assertEqual(dated['name'], 'Илона')
+
     def test_phone_only_event_queued_and_sent(self):
         message = types.SimpleNamespace(
             chat=types.SimpleNamespace(id=1234, title=None),
@@ -111,6 +120,39 @@ class ParsingTests(unittest.TestCase):
                 self.assertEqual(send.call_args.args[0]['raw_text'], body)
         self.assertEqual(bot._delivery_queue.intake_summary()['created'], 3)
 
+    def test_long_sanuzel_request_with_payment_terms_is_not_filtered(self):
+        text = ('Временный номер: +7 984 328-59-26 Антон\n'
+                'Нужен капитальный ремонт раздельного санузла под ключ.\n'
+                'Объект: Москва, ул. Вавилова, 48 (сталинка, потолки 3 м).\n'
+                'Ванная 3 м2, туалет 1,5 м2. Замена труб, электрика, плитка.\n'
+                'Официальный договор, фиксированная смета, поэтапная оплата '
+                'без предоплаты за работы. Когда приедет сметчик?')
+        event = types.SimpleNamespace(
+            chat=types.SimpleNamespace(id=-10001, title='Трафик от Натальи'),
+            message_id=400, text=text,
+            from_user=types.SimpleNamespace(is_bot=False),
+        )
+        with patch.object(bot, 'send_to_bitrix', return_value=(400, 'ok', '')) as send, \
+             patch.object(bot, 'send_review_notifications') as dm, \
+             patch.object(bot, 'set_reaction'):
+            bot.handle_message(event)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[0]['name'], 'Антон')
+        self.assertEqual(send.call_args.args[0]['phone'], '+79843285926')
+        self.assertEqual(send.call_args.args[1], 'UC_XY76YG')
+        dm.assert_not_called()
+
+    def test_bot_author_text_with_phone_is_not_silently_discarded(self):
+        event = types.SimpleNamespace(
+            chat=types.SimpleNamespace(id=-10002, title='Заявки Виктор'),
+            message_id=401, text='79150892992 Илона, нужен ремонт',
+            from_user=types.SimpleNamespace(is_bot=True),
+        )
+        with patch.object(bot, 'send_to_bitrix', return_value=(401, 'ok', '')) as send, \
+             patch.object(bot, 'set_reaction'):
+            bot.handle_message(event)
+        send.assert_called_once()
+
     def test_edited_message_can_become_a_lead(self):
         event = types.SimpleNamespace(
             chat=types.SimpleNamespace(id=-2002, title='Заявки Виктор'),
@@ -138,7 +180,7 @@ class ParsingTests(unittest.TestCase):
         send.assert_called_once()
         self.assertIn('Елена', send.call_args.args[0]['raw_text'])
 
-    def test_status_and_duplicate_are_audited_without_crm_delivery(self):
+    def test_status_with_phone_is_sent_to_crm_dedup_and_audited(self):
         event = types.SimpleNamespace(
             chat=types.SimpleNamespace(id=-2003, title='Заявки Виктор'),
             message_id=201, text='89161234567 недозвон',
@@ -147,12 +189,12 @@ class ParsingTests(unittest.TestCase):
         with patch.object(bot, 'send_to_bitrix', return_value=(None, 'duplicate', '')) as send, \
              patch.object(bot, 'set_reaction'):
             bot.handle_message(event)
-            send.assert_not_called()
-            self.assertEqual(bot._delivery_queue.intake_summary()['skipped'], 1)
+            self.assertEqual(send.call_count, 1)
+            self.assertEqual(bot._delivery_queue.intake_summary()['duplicate'], 1)
             event.message_id = 202
             event.text = '89161234567 Иван косметика'
             bot.handle_message(event)
-        self.assertEqual(bot._delivery_queue.intake_summary()['duplicate'], 1)
+        self.assertEqual(bot._delivery_queue.intake_summary()['duplicate'], 2)
 
     def test_intake_stats_only_for_authorized_private_admin(self):
         event = types.SimpleNamespace(
@@ -167,11 +209,25 @@ class ParsingTests(unittest.TestCase):
             bot.cmd_intake_stats(event)
             self.assertEqual(reply.call_count, 1)
 
+    def test_repeated_crm_failure_notifies_admin_and_remains_retryable(self):
+        queue = bot._delivery_queue
+        queue.enqueue(-100, 900, 'Заявки Виктор', '89161234567 ремонт кухни')
+        for _ in range(3):
+            queue.defer(-100, 900)
+        with patch.object(bot, 'REVIEW_ADMIN_CHAT_ID', 1126874839), \
+             patch.object(bot.bot, 'send_message') as notify:
+            bot.send_delivery_alerts()
+            bot.send_delivery_alerts()
+        notify.assert_called_once()
+        self.assertIn('не дошла до CRM', notify.call_args.args[1])
+        self.assertEqual(len(DeliveryQueue(queue.path).ready()), 0)
+        self.assertEqual(DeliveryQueue(queue.path).retry_alerts_to_notify(), [])
+
     def test_polling_subscribes_to_edits_and_review_button_events(self):
         self.assertEqual(set(bot.ALLOWED_UPDATES),
                          {'message', 'edited_message', 'callback_query'})
 
-    def test_edited_review_becoming_clear_request_invalidates_old_buttons(self):
+    def test_edited_phone_request_is_sent_without_review(self):
         event = types.SimpleNamespace(
             chat=types.SimpleNamespace(id=-2010, title='Заявки Виктор'),
             message_id=300, text='Мария +7 916 123-45-67, Москва, нужен расчёт',
@@ -181,12 +237,10 @@ class ParsingTests(unittest.TestCase):
              patch.object(bot, 'send_to_bitrix', return_value=(300, 'ok', '')) as send, \
              patch.object(bot, 'set_reaction'):
             bot.handle_message(event)
-            review_id = bot._delivery_queue.reviews_to_notify()[0][0]
-            event.text = 'Мария +7 916 123-45-67, Москва, ремонт кухни'
+            event.text = 'Без телефона: детали уточняются'
             bot.handle_message(event)
         send.assert_called_once()
-        changed, _ = bot._delivery_queue.decide_review(review_id, True, 1126874839)
-        self.assertFalse(changed)
+        self.assertEqual(bot._delivery_queue.reviews_to_notify(), [])
 
     def test_group_request_with_existing_crm_contact_is_rejected_and_acked(self):
         message = types.SimpleNamespace(
@@ -205,7 +259,7 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(post.call_args.args[0], 'crm.duplicate.findByComm')
         reaction.assert_called_once_with(-112, 330, '❌')
 
-    def test_ambiguous_request_is_reviewed_and_not_auto_sent(self):
+    def test_short_unusual_request_is_auto_sent_without_admin_review(self):
         message = types.SimpleNamespace(
             chat=types.SimpleNamespace(id=-1000, title='Заявки Виктор'),
             message_id=44, text='Мария +7 916 123-45-67, Москва, нужен расчёт',
@@ -213,14 +267,12 @@ class ParsingTests(unittest.TestCase):
         )
         with patch.object(bot, 'REVIEW_ADMIN_CHAT_ID', 123), \
              patch.object(bot, 'send_review_notifications') as notify, \
-             patch.object(bot, 'send_to_bitrix') as send:
+             patch.object(bot, 'send_to_bitrix', return_value=(42, 'ok', '')) as send, \
+             patch.object(bot, 'set_reaction'):
             bot.handle_message(message)
-            bot.handle_message(message)
-        send.assert_not_called()
-        self.assertEqual(notify.call_count, 2)
-        reviews = bot._delivery_queue.reviews_to_notify()
-        self.assertEqual(len(reviews), 1)
-        self.assertIn('Мария', reviews[0][2])
+        send.assert_called_once()
+        notify.assert_not_called()
+        self.assertEqual(bot._delivery_queue.reviews_to_notify(), [])
 
     def test_admin_is_notified_once_with_approval_buttons(self):
         review_id = bot._delivery_queue.add_review(
@@ -332,7 +384,7 @@ class ParsingTests(unittest.TestCase):
     def test_no_phone_not_a_lead(self):
         self.assertEqual(bot.extract_phones('Борис, плитка в санузле'), [])
 
-    def test_status_updates_and_chat_are_not_new_leads(self):
+    def test_status_updates_with_phone_are_always_new_lead_candidates(self):
         messages = [
             '89775179200 Борис перезвонить завтра, санузел',
             '89775179200 выезд состоялся, ремонт ванной',
@@ -341,7 +393,7 @@ class ParsingTests(unittest.TestCase):
         ]
         for message in messages:
             with self.subTest(message=message):
-                self.assertFalse(bot.is_new_lead_message(message))
+                self.assertTrue(bot.is_new_lead_message(message))
 
     def test_valid_short_lead_passes_filter(self):
         self.assertTrue(bot.is_new_lead_message(self.SAMPLE))
